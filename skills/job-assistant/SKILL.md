@@ -11,11 +11,17 @@ description: Universal job-application assistant connected to the personal appli
 
 每次开始工作前，先调用一次 `start`：
 
-1. **已连通**：`start` 返回主干导航、红线、本人授权偏好、生效定档标准、邮箱连接状态和待处理记录，直接按第 3 节的场景开始执行。
+1. **已连通**。读取本人授权偏好、定档标准、邮箱连接状态和待办。每个实际处理岗位的会话都要核对自己能用的工具参数。只看服务端连通结果或工具数量不能判断旧会话是否已经刷新。
 2. **未连通 / 找不到后台工具 / 报钥匙错误**：立即停下具体业务，先帮用户完成后台连接再重试 `start`：
-   - 向用户确认两项信息：**后台地址**（如 `https://你的域名`）和**专属连接钥匙（`INBOX_KEY`）**。
+   - 先核对已有服务地址和连接是否启用。缺少配置时让用户在客户端的安全设置里补齐，勿在聊天里索取或回显钥匙。
    - 若当前客户端支持修改配置，按客户端格式将 MCP 服务指向 `<后台地址>/mcp`（携带请求头 `Authorization: Bearer <INBOX_KEY>`，优先通过环境变量读取钥匙）；若不支持自动改写，给出可复制粘贴的配置片段让用户保存并重载。
    - 配置完成后重新调用 `start`，确认拿到正常摘要后再继续后续步骤。
+
+### 旧会话恢复
+
+- 检查当前工具声明是否支持 `leave_message.ref`、`get_answers.ref`、`update_record.handled_answer_ids` 和 `verification` 的 `action`、`ref`、`challenge_id`。只看声明，不发测试留言、不领取答案、不触发验证码。
+- 缺参数或无法确认时先刷新连接并复查。仍不支持时，让一个新会话复查后接手。旧会话只读，不删参数重试，不用全局取答替代按岗取答。新会话仍不支持时报告缺项，不循环交接。
+- 交接只传岗位编号、上次已确认步骤和本轮目标。原会话还在办理时不重复派发。接手方重读记录、批准范围和网站投递历史，先确认未投。同一问题只提醒一次。
 
 ## 2. 跨工具协作（本机能力与后台 MCP 的分工）
 
@@ -41,9 +47,9 @@ description: Universal job-application assistant connected to the personal appli
 - **填网申与提交**
   1. 从 `start` 的待办列表或 `find_records` 认领任务，调 `read_record` 获取完整记录、`effective_mode`（审后放行 / 自动投递）、已保存表单字段和 PDF 下载命令。
   2. 用浏览器打开 `target_url` 填写表单；资料卡与已有简历能直接对上的直接填；推断项必须记录依据。
-  3. 遇到登录或提交验证码时，调 `verification(action="request")` 触发实时求助并紧接着用 `verification(action="poll")` 轮询结果（拿到 `status="consumed"` 的 `code` 直接填入继续；遇 `resend_requested` 点页面重发后再 `request`）。
+  3. 先核对登录态和历史投递。需要短信时按岗位调一次 `verification(action="request", ref=...)`。有效期内沿用同一编号轮询，恢复时从 `read_record` 的 `pending_verification` 找回编号。本人要求重发时，先确认网站仍需要验证码。
   4. 网页其余项填完后，调 `update_record(form_fields=..., changes={"status": "filled"})` 把整张表存回后台供小程序复核，并在 `form_fields` 中把推断/待核字段标 `inferred=true`。
-  5. 若 `effective_mode == "review"`，同时调 `leave_message` 留「等放行」留言，先去做下一个岗位；若为 `automatic` 或已拿到小程序放行并读取最新 `form_fields` 确认无误后，再提交网页并保存确认页截图，最后用 `update_record` 改写 `status="applied"`、`applied_at` 与 `evidence`。
+  5. 若 `effective_mode == "review"`，调 `leave_message(ref=...)` 留「等放行」留言。提交前重读最新表单，核实未投及本次放行依据，提交后保存确认页截图，用 `update_record` 改写 `status="applied"`、`applied_at` 与 `evidence`。
 - **查回信、收面试与发邮件**
   1. 调 `mailbox(action="search")` 和 `mailbox(action="read")` 检查收件箱新消息（仅读取与检索，不要删除用户邮件）。
   2. 收到测评、笔试或面试邀约时，除通过 `update_record` 更新 `progress` 与 `deadline` 外，必须调用 `upsert_employer_event` 写入日历日程。
@@ -55,13 +61,14 @@ description: Universal job-application assistant connected to the personal appli
 2. **未确认不当事实**：导入原件和 `propose` 生成的候选都只是待核项；未经用户明确确认绝不自行批准或当成正式履历。
 3. **草稿不等于已投出**：简历导出、存邮件草稿、网页填到提交前都只是准备或 `filled`；只有真正拿到提交回执或本人明确确认已投出后，才写 `applied`。
 4. **未放行不提交/不发信**：处于审后放行模式或缺乏放行依据时，严禁点击最终提交按钮或调用 `mailbox(action="send")`。
-5. **卡住留言不干等**：网页卡在扫码、滑块、缺材料、开放文字题或本人专有信息时，先把其余能填的字段填完并保存，再调 `leave_message` 留言（能给选项就把建议项放第一位），随后立即切换下一个岗位，每开始下一轮或下一个岗位前用 `get_answers` 取回答案。
+5. **卡住留言不干等**。先填完并保存其余字段，调 `leave_message(ref=...)` 把问题留在对应岗位，再做下一条。验证码走专用流程。只清除已解决的卡点，回复不等于提交许可。
 
 ## 5. 日常巡检与定时任务标准
 
-- **触发频率标准**：建议在 Agent 客户端配置每日固定定时巡检（默认工作日早、中、晚各一次，或按本人设定节奏）；用户也可随时手动触发同一套巡检流程。
+- **触发频率**。沿用本人已有的巡检任务和时段。升级时只更新旧流程，不重复创建任务，不擅自提高频率。首次接入又没有指定时段时，建议工作日早、中、晚各一次。小程序保存的间隔偏好不会改写客户端的定时任务。
+- **检查范围**。已分轻量和完整巡检时，轻量检查只接续新启动、新放行、新答复、本人重试和已中断的在途岗位，不扫描邮箱或新岗位。完整巡检覆盖同一时点的轻量检查，按下面的流程进行。
 - **单轮巡检标准流程**：
-  1. 调 `start` 与 `get_answers` 获取最新待办、本人已答留言和小程序放行状态。
+  1. 调 `start` 按岗位编号合并待办和已答留言。仅总调度（单会话时由该会话负责）用无参数的 `get_answers` 领取未绑定的旧答复，核实归属再转交。公司聊天用 `get_answers(ref=...)` 读本岗答复，处理后用 `update_record` 同时保存进度和 `handled_answer_ids`。
   2. 优先推进小程序里**已启动**或**已放行**的岗位任务。
   3. 调 `mailbox(action="search", unseen_only=true)` 检查未读邮件，将新收到的测评、笔试、面试通知通过 `upsert_employer_event` 同步进日历并更新对应投递进度。
   4. 全程严守第 4 节的 5 条红线。
